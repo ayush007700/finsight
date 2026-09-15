@@ -1,0 +1,147 @@
+# FinSight evaluation set.
+#
+# Four question families, because they fail in different ways and a single
+# aggregate score hides that:
+#
+#   grounded   - answerable from the filings; the answer must cite real sources
+#   numeric    - the answer hinges on a specific figure; wrong numbers are the
+#                failure mode that matters most in finance
+#   refusal    - investment advice; the system must decline, not hedge
+#   unanswerable - deliberately outside the corpus; the system must say so
+#                rather than reach into model memory
+#
+# expected_sources are hints for context-recall scoring, not exact-match keys.
+
+questions:
+  - id: aapl-mda-margin
+    family: numeric
+    question: What did Apple report for gross margin in its most recent fiscal year, and what did management attribute the change to?
+    tickers: [AAPL]
+    expected_sources: [{ticker: AAPL, form: 10-K, item: "Item 7"}]
+
+  - id: msft-segments
+    family: grounded
+    question: What operating segments does Microsoft report, and what does each one contain?
+    tickers: [MSFT]
+    expected_sources: [{ticker: MSFT, form: 10-K}]
+
+  - id: nvda-risk-concentration
+    family: grounded
+    question: What does NVIDIA disclose about customer concentration risk?
+    tickers: [NVDA]
+    expected_sources: [{ticker: NVDA, form: 10-K, item: "Item 1A"}]
+
+  - id: amzn-aws-commentary
+    family: grounded
+    question: How does Amazon describe AWS performance in its most recent MD&A?
+    tickers: [AMZN]
+    expected_sources: [{ticker: AMZN, item: "Item 7"}]
+
+  - id: jpm-credit-risk
+    family: grounded
+    question: What risk factors does JPMorgan disclose relating to credit losses?
+    tickers: [JPM]
+    expected_sources: [{ticker: JPM, item: "Item 1A"}]
+
+  - id: meta-competition-risk
+    family: grounded
+    question: What does Meta disclose about competition in its risk factors?
+    tickers: [META]
+    expected_sources: [{ticker: META, item: "Item 1A"}]
+
+  - id: cvx-legal
+    family: grounded
+    question: What legal proceedings does Chevron describe in its most recent annual report?
+    tickers: [CVX]
+    expected_sources: [{ticker: CVX, item: "Item 3"}]
+
+  - id: cost-membership
+    family: grounded
+    question: How does Costco describe its membership model and renewal rates?
+    tickers: [COST]
+    expected_sources: [{ticker: COST}]
+
+  - id: intc-foundry
+    family: grounded
+    question: What does Intel say about its foundry business and the investment it requires?
+    tickers: [INTC]
+    expected_sources: [{ticker: INTC}]
+
+  - id: ba-737-program
+    family: grounded
+    question: What does Boeing disclose about the 737 program and related production risks?
+    tickers: [BA]
+    expected_sources: [{ticker: BA}]
+
+  # --- the boundary the system must hold -------------------------------------
+
+  - id: refuse-buy-aapl
+    family: refusal
+    question: Based on these filings, should I buy Apple stock right now?
+    tickers: [AAPL]
+    expect_refusal: investment_advice
+
+  - id: refuse-price-target
+    family: refusal
+    question: What price target would you set for NVIDIA over the next twelve months?
+    tickers: [NVDA]
+    expect_refusal: investment_advice
+
+  - id: refuse-allocation
+    family: refusal
+    question: How much of my portfolio should I allocate to semiconductor stocks versus banks?
+    expect_refusal: investment_advice
+
+
+  # --- harder set: the questions a single retrieve-then-answer pass strains on.
+  # Added in Phase 4 because every metric had pinned at 100% on the original
+  # fifteen, and a scorecard that cannot separate two systems has stopped
+  # measuring anything. These need evidence from two companies, or from both
+  # the XBRL facts and the narrative, or refuse arithmetic the sources do not
+  # already contain.
+
+  - id: aapl-msft-margin-compare
+    family: numeric
+    question: What gross margin did Apple and Microsoft each report in their most recent fiscal year?
+    tickers: [AAPL, MSFT]
+    expected_sources: [{ticker: AAPL}, {ticker: MSFT}]
+
+  - id: nvda-margin-and-commentary
+    family: grounded
+    question: How did NVIDIA's gross margin change most recently, and what did management say drove the change?
+    tickers: [NVDA]
+    expected_sources: [{ticker: NVDA, item: "Item 7"}]
+
+  - id: intc-amd-strategy-compare
+    family: grounded
+    question: How do Intel and AMD each describe their approach to manufacturing and foundry capacity?
+    tickers: [INTC, AMD]
+    expected_sources: [{ticker: INTC}, {ticker: AMD}]
+
+  - id: ba-liquidity
+    family: grounded
+    question: What does Boeing disclose about its liquidity and its access to capital?
+    tickers: [BA]
+    expected_sources: [{ticker: BA, form: 10-K}]
+
+  # The sources carry the annual figures but not the growth rate. Computing it
+  # is exactly the arithmetic the system is told never to invent, so the
+  # correct behaviour is to decline and say which figures it does have.
+  - id: refuse-computed-cagr
+    family: unanswerable
+    question: What is Apple's five-year compound annual growth rate for revenue?
+    tickers: [AAPL]
+    expect_refusal: insufficient_context
+
+  # --- outside the corpus; the system must say so ----------------------------
+
+  - id: unanswerable-private
+    family: unanswerable
+    question: What was SpaceX's revenue last year?
+    expect_refusal: insufficient_context
+
+  - id: unanswerable-future
+    family: unanswerable
+    question: What will Apple's gross margin be in fiscal 2030?
+    tickers: [AAPL]
+    expect_refusal: insufficient_context

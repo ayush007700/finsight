@@ -1,0 +1,27 @@
+# Core LLM / AWS
+anthropic[bedrock]>=1.0.0
+openai>=2.0  # independent LLM-judge (FINSIGHT_JUDGE_MODEL=gpt-*)
+sagemaker>=2.200  # Phase 2/5: training jobs and endpoints
+boto3>=1.40.0
+
+# Agent orchestration (Phase 3)
+langgraph>=1.2
+
+# Data store
+psycopg[binary]>=3.2
+pgvector>=0.3.0
+
+# Ingestion
+httpx>=0.28
+tenacity>=9.0
+beautifulsoup4>=4.12
+lxml>=5.0
+
+# Config / CLI / misc
+pydantic>=2.9
+pydantic-settings>=2.6
+python-dotenv>=1.0
+typer>=0.15
+rich>=13.9
+PyYAML>=6.0
+tqdm>=4.66

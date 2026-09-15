@@ -1,0 +1,9 @@
+# Installed by SageMaker into the PyTorch Deep Learning Container before
+# train.py runs. torch itself comes from the container -- do not pin it here.
+# Pinned to the versions the CPU dry run (sub-step 5.4) was verified against.
+transformers==5.17.0
+trl==1.13.0
+peft>=0.15
+datasets>=3.0
+accelerate>=1.6
+bitsandbytes>=0.45
