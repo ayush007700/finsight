@@ -29,6 +29,7 @@ from botocore.exceptions import (
 )
 
 from finsight.config import get_settings
+from finsight.observability.trace import record
 
 # Bedrock's Titan endpoint embeds one string per call, so bulk indexing is a
 # loop; this bounds each request well inside Titan V2's 8192-token limit.
@@ -113,13 +114,17 @@ class TitanEmbedder:
                 "normalize": True,
             }
         )
+        started = time.perf_counter()
         response = self._client.invoke_model(
             modelId=self.model_id,
             body=body,
             accept="application/json",
             contentType="application/json",
         )
-        return json.loads(response["body"].read())["embedding"]
+        payload = json.loads(response["body"].read())
+        record("bedrock", self.model_id, int(payload.get("inputTextTokenCount", 0)), 0,
+               int((time.perf_counter() - started) * 1000), kind="embedding")
+        return payload["embedding"]
 
     def embed(self, text: str) -> list[float]:
         last_error: Exception | None = None

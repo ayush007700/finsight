@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from dotenv import load_dotenv
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -66,6 +66,27 @@ class Settings(BaseSettings):
     # and compliance nodes. Empty means the writer uses the answer model.
     writer_provider: str = ""  # "" | "sagemaker" | "converse" | "bedrock" | "anthropic"
     writer_model: str = ""     # endpoint name for sagemaker
+    # Name of the LoRA adapter TGI should apply (LORA_ADAPTERS=<name>=<path>
+    # at deploy time). Empty means the bare base model.
+    sagemaker_adapter: str = ""
+    # Which server sits behind the endpoint: "tgi" (chat completions +
+    # response_format), "vllm" (LMI inputs/parameters), or "triton" (KServe
+    # v2 tensors against the vLLM backend).
+    sagemaker_engine: str = "tgi"
+    # Endpoints can live in a different region from Bedrock -- GPU capacity
+    # is regional, and ap-south-1 ran out of g5/g6e instances on 2026-09-15.
+    sagemaker_region: str = ""  # empty = aws_region
+    # Phase 6 cost accounting: the endpoint bills by the instance-hour, so a
+    # query's cost is hourly price x its latency. The type names the price
+    # row in observability/cost.py; the override wins when set.
+    sagemaker_instance_type: str = "ml.g5.2xlarge"
+    sagemaker_hourly_usd: float = 0.0
+
+    # Phase 6 tracing. All three empty = tracing off; nothing is imported.
+    langfuse_public_key: str = Field(default="", validation_alias="LANGFUSE_PUBLIC_KEY")
+    langfuse_secret_key: str = Field(default="", validation_alias="LANGFUSE_SECRET_KEY")
+    langfuse_host: str = Field(default="https://cloud.langfuse.com", validation_alias=AliasChoices("LANGFUSE_HOST", "LANGFUSE_BASE_URL"))
+    langfuse_environment: str = Field(default="dev", validation_alias="LANGFUSE_ENVIRONMENT")
 
     # Hugging Face read token for the gated Llama weights. Read from HF_TOKEN
     # (no FINSIGHT_ prefix) so the same variable works for the HF CLI.

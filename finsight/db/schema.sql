@@ -142,6 +142,11 @@ CREATE TABLE IF NOT EXISTS eval_results (
 
 CREATE INDEX IF NOT EXISTS eval_results_run_idx ON eval_results (run_id);
 
+-- Phase 6: dollars per answer and the per-node call records behind them
+-- (finsight/observability). Added after the table existed, hence ALTER.
+ALTER TABLE eval_results ADD COLUMN IF NOT EXISTS cost_usd NUMERIC(12, 6);
+ALTER TABLE eval_results ADD COLUMN IF NOT EXISTS calls JSONB;
+
 -- ============================================================================
 -- Canonical financial views
 -- ============================================================================

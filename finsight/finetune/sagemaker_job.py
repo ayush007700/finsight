@@ -120,7 +120,7 @@ def launch(
     epochs: float = 3,
     max_length: int = 8192,
     spot: bool = False,
-    max_run_s: int = 4 * 3600,
+    max_run_s: int = 8 * 3600,   # measured: 927 ex x 3 epochs = 4.3 h on g5.2xlarge; a 4 h cap killed run 1 at 92%
     hf_token: str = "",
     wait: bool = False,
 ) -> str:
@@ -205,6 +205,51 @@ def launch(
     return trainer._latest_training_job.training_job_name
 
 
+def launch_merge(
+    adapter_s3: str,
+    out_version: str,
+    instance_type: str = "ml.m5.4xlarge",   # 16 vCPU / 64 GB RAM: bf16 8B (16 GB) + headroom
+    hf_token: str = "",
+    wait: bool = False,
+) -> str:
+    """Merge adapter into base on a CPU instance; merged checkpoint lands
+    uncompressed at s3://<bucket>/models/<out_version>/ so vLLM can load it
+    straight from the prefix (no 16 GB tar to unpack)."""
+    from sagemaker.core import image_uris
+    from sagemaker.core.helper.session_helper import Session
+    from sagemaker.train.configs import Compute, InputData, OutputDataConfig, SourceCode, StoppingCondition
+
+    if not hf_token:
+        raise ValueError("HF_TOKEN is required to pull the gated Llama weights.")
+    settings = get_settings()
+    region = settings.aws_region
+    bucket = bucket_name()
+    job_name = f"finsight-merge-{out_version}-{time.strftime('%Y%m%d-%H%M%S')}"
+    image = image_uris.retrieve(
+        "pytorch", region, version=FRAMEWORK_VERSION, py_version=PY_VERSION,
+        image_scope="training", instance_type=instance_type,
+    )
+    Trainer = _linux_newlines_trainer()
+    trainer = Trainer(
+        sagemaker_session=Session(boto_session=boto3.Session(region_name=region)),
+        role=role_arn(),
+        base_job_name=job_name,
+        training_image=image,
+        source_code=SourceCode(source_dir=str(SOURCE_DIR), requirements="requirements.txt", entry_script="merge.py"),
+        compute=Compute(instance_type=instance_type, instance_count=1, volume_size_in_gb=100),
+        stopping_condition=StoppingCondition(max_runtime_in_seconds=2 * 3600),
+        output_data_config=OutputDataConfig(
+            s3_output_path=f"s3://{bucket}/models/{out_version}", compression_type="NONE"
+        ),
+        environment={"HF_TOKEN": hf_token, "HF_HOME": "/opt/ml/input/hf_cache"},
+    )
+    trainer.train(
+        input_data_config=[InputData(channel_name="adapter", data_source=adapter_s3.rstrip("/") + "/")],
+        wait=wait, logs=wait,
+    )
+    return trainer._latest_training_job.training_job_name
+
+
 def describe_job(job_name: str) -> dict:
     settings = get_settings()
     sm = boto3.client("sagemaker", region_name=settings.aws_region)
@@ -226,13 +271,16 @@ def live_resources() -> dict[str, list[str]]:
     """Endpoints and in-progress jobs -- the two things that cost money after
     you stop looking. Run after every session."""
     settings = get_settings()
-    sm = boto3.client("sagemaker", region_name=settings.aws_region)
-    endpoints = [
-        f"{e['EndpointName']} ({e['EndpointStatus']})"
-        for e in sm.list_endpoints()["Endpoints"]
-    ]
-    jobs = [
-        f"{j['TrainingJobName']} ({j['TrainingJobStatus']})"
-        for j in sm.list_training_jobs(StatusEquals="InProgress")["TrainingJobSummaries"]
-    ]
+    regions = {settings.aws_region, settings.sagemaker_region or settings.aws_region}
+    endpoints, jobs = [], []
+    for r in sorted(regions):
+        sm = boto3.client("sagemaker", region_name=r)
+        endpoints += [
+            f"{e['EndpointName']} ({e['EndpointStatus']}, {r})"
+            for e in sm.list_endpoints()["Endpoints"]
+        ]
+        jobs += [
+            f"{j['TrainingJobName']} ({j['TrainingJobStatus']}, {r})"
+            for j in sm.list_training_jobs(StatusEquals="InProgress")["TrainingJobSummaries"]
+        ]
     return {"endpoints": endpoints, "training_jobs": jobs}

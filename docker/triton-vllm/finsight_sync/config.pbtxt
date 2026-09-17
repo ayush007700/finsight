@@ -1,0 +1,15 @@
+name: "finsight_sync"
+backend: "python"
+max_batch_size: 0
+input [
+  { name: "text_input",          data_type: TYPE_STRING, dims: [ 1 ] },
+  { name: "sampling_parameters", data_type: TYPE_STRING, dims: [ 1 ], optional: true }
+]
+output [
+  { name: "text_output", data_type: TYPE_STRING, dims: [ 1 ] }
+]
+# One instance = one synchronous worker = one request at a time, which
+# serialises the endpoint (load test at concurrency 4: 2/16 ok, the rest
+# hit SageMaker's 60 s invoke timeout in the queue). Eight workers let
+# vLLM see concurrent requests and batch them.
+instance_group [ { count: 8, kind: KIND_CPU } ]

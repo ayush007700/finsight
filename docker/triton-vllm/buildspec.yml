@@ -1,0 +1,28 @@
+# CodeBuild: pull NVIDIA's Triton+vLLM image, add the SageMaker `serve`
+# entrypoint, push to our ECR. Runs inside AWS so the ~20 GB image never
+# crosses a home connection. Needs privileged mode (docker-in-docker) and a
+# LARGE compute type for the disk.
+version: 0.2
+
+env:
+  variables:
+    IMAGE_REPO: finsight-triton-vllm
+    IMAGE_TAG: "25.04"
+
+phases:
+  pre_build:
+    commands:
+      - ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+      - REGION=$AWS_DEFAULT_REGION
+      - ECR=$ACCOUNT.dkr.ecr.$REGION.amazonaws.com
+      - aws ecr get-login-password --region $REGION | docker login --username AWS --password-stdin $ECR
+      - echo "target $ECR/$IMAGE_REPO:$IMAGE_TAG"
+  build:
+    commands:
+      - cd docker/triton-vllm
+      - docker build -t $IMAGE_REPO:$IMAGE_TAG .
+      - docker tag $IMAGE_REPO:$IMAGE_TAG $ECR/$IMAGE_REPO:$IMAGE_TAG
+  post_build:
+    commands:
+      - docker push $ECR/$IMAGE_REPO:$IMAGE_TAG
+      - echo "pushed $ECR/$IMAGE_REPO:$IMAGE_TAG"

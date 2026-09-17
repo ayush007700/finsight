@@ -108,6 +108,22 @@ def parse_claim_value(value: str) -> tuple[float, bool] | None:
     return magnitude, is_percentage
 
 
+# A figure that carries money, a percentage, or a magnitude word. Years,
+# Item numbers, "10-K" and "three months" are numbers but not claims.
+FINANCIAL_FIGURE = re.compile(
+    r"(?:\$\s?\d[\d,]*(?:\.\d+)?)"                                   # $391.0 / $1,234
+    r"|(?:\d[\d,]*(?:\.\d+)?\s?%)"                                    # 46.2%
+    r"|(?:\d[\d,]*(?:\.\d+)?\s?(?:million|billion|thousand|bn|mn))"  # 12.5 billion
+    r"|(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?)",                              # 1,234,567
+    re.IGNORECASE,
+)
+
+
+def extract_financial_figures(text: str) -> list[str]:
+    """Figures an answer *asserts* -- the ones numeric_claims must list."""
+    return FINANCIAL_FIGURE.findall(text)
+
+
 def extract_numbers(text: str) -> list[float]:
     values: list[float] = []
     for token in NUMBER_TOKEN.findall(text):

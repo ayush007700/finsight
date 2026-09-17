@@ -41,6 +41,7 @@ from finsight.agent.llm import complete, use_model
 from finsight.config import get_settings
 from finsight.agent.qa import ANSWER_SCHEMA, SYSTEM_PROMPT, Answer
 from finsight.db.session import connect
+from finsight.observability.trace import collect_calls, in_node
 from finsight.rag.retriever import RetrievedChunk, format_context, search
 
 # One revision only. A second pass on the same evidence tends to reword rather
@@ -307,7 +308,7 @@ def _refuse(state: GraphState) -> GraphState:
 
 def _comply(state: GraphState) -> GraphState:
     """Deterministic gate: the eval metrics, run before the answer is returned."""
-    from finsight.evaluation.metrics import check_citations, check_numeric_grounding
+    from finsight.evaluation.metrics import check_citations, check_numeric_grounding, extract_financial_figures
 
     candidate = _to_answer(state, latency_ms=0)
     issues: list[str] = []
@@ -323,6 +324,18 @@ def _comply(state: GraphState) -> GraphState:
         issues.append(
             f"{total - grounded} of {total} numeric claims could not be found in "
             "the source they cite."
+        )
+
+    # A figure stated in prose but absent from numeric_claims is invisible to
+    # the grounding check above. That is how an answer can be "100% grounded"
+    # with nothing verified. Treat it as a defect to revise, not a pass.
+    stated = extract_financial_figures(candidate.answer)
+    if candidate.answerable and stated and not candidate.numeric_claims:
+        issues.append(
+            f"The answer states {len(stated)} figure(s) ({', '.join(stated[:4])}) but "
+            "numeric_claims is empty. "
+            "List every figure you state, copied exactly from its source, with the "
+            "source index."
         )
 
     return {"issues": issues, "revisions": state.get("revisions", 0) + 1}
@@ -354,14 +367,21 @@ def _after_comply(state: GraphState) -> Literal["write", "__end__"]:
     return END
 
 
+def _named(name: str, fn):
+    """Run a node inside `in_node(name)` so every model call it makes is
+    recorded against that node (finsight.observability)."""
+    def run(state: GraphState) -> GraphState:
+        with in_node(name):
+            return fn(state)
+    run.__name__ = fn.__name__
+    return run
+
+
 def build_graph():
     builder = StateGraph(GraphState)
-    builder.add_node("route", _route)
-    builder.add_node("retrieve", _retrieve)
-    builder.add_node("calculate", _calculate)
-    builder.add_node("write", _write)
-    builder.add_node("refuse", _refuse)
-    builder.add_node("comply", _comply)
+    for name, fn in (("route", _route), ("retrieve", _retrieve), ("calculate", _calculate),
+                     ("write", _write), ("refuse", _refuse), ("comply", _comply)):
+        builder.add_node(name, _named(name, fn))
 
     builder.add_edge(START, "route")
     builder.add_conditional_edges("route", _after_router)
@@ -409,12 +429,18 @@ def ask(
     """Same signature and return type as the Phase 1 agent, so the eval harness
     and the CLI can run either engine against the same scorecard."""
     started = time.perf_counter()
-    final = get_graph().invoke(
-        {
-            "question": question,
-            "tickers": list(tickers) if tickers else None,
-            "forms": list(forms) if forms else None,
-            "top_k": top_k,
-        }
-    )
-    return _to_answer(final, int((time.perf_counter() - started) * 1000))
+    with collect_calls(question) as calls:
+        final = get_graph().invoke(
+            {
+                "question": question,
+                "tickers": list(tickers) if tickers else None,
+                "forms": list(forms) if forms else None,
+                "top_k": top_k,
+            }
+        )
+        answer = _to_answer(final, int((time.perf_counter() - started) * 1000))
+        calls.output = answer.answer  # while the trace is still open
+    answer.calls = calls
+    answer.cost_usd = sum(c.cost_usd for c in calls)
+    answer.trace_url = calls.trace_url
+    return answer

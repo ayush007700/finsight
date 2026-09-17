@@ -170,14 +170,14 @@ specific failures named, then the answer ships or fails honestly.
 | 1 | RAG MVP: chunk, embed, single-agent grounded Q&A, eval loop | **Done** |
 | 3 | LangGraph multi-agent: router, retrieval, calculation, compliance, writer | **Done** |
 | 4 | Guardrails + full eval harness (numeric accuracy, LLM-judge, RAGAS-style) | **Done** |
-| 2 | LoRA/QLoRA fine-tune on SageMaker, compare to baseline | Deferred by choice |
-| 5 | Merge LoRA, optimize (vLLM/TensorRT-LLM), serve via Triton on SageMaker | Not started |
-| 6 | Observability (Langfuse/Phoenix, CloudWatch), demo, writeup | Not started |
+| 2 | Self-distilled SFT set + QLoRA fine-tune of Llama-3.1-8B on SageMaker | **Done** (two iterations, v2 in production) |
+| 5 | Merge LoRA, serve on SageMaker (TGI, and Triton + vLLM BYOC), load test | **Done** |
+| 6 | Observability: cost per query, Langfuse traces, CloudWatch dashboard + alarms | **Done** |
 
-Phases 2 and 5 were deliberately deferred until 3 and 4 were complete. Phase 2's
-deliverable is *a comparison against the Phase 1 baseline* — running it before
-the eval harness could be trusted would have produced an uninterpretable result,
-at the only phase that costs real GPU money.
+Phases 2 and 5 were deliberately run after 3 and 4. Phase 2's deliverable is
+*a comparison against the baseline* — running it before the eval harness could
+be trusted would have produced an uninterpretable result, at the only phase
+that costs real GPU money. Results are in the next section.
 
 ### Measured results
 
@@ -222,6 +222,79 @@ Context precision rose from 31.7% to 48.3% — the graph cites a much larger
 share of what it retrieves, because numeric questions skip retrieval entirely
 rather than pulling twelve chunks nobody reads.
 
+### Self-hosted writer: fine-tuning and serving results
+
+The writer node is the one call in the graph that does the reading and
+writing. Phase 2 replaced Claude in that role with a fine-tuned Llama-3.1-8B;
+Phase 5 served it. Everything else in the graph — routing, retrieval, the
+deterministic compliance gate — is unchanged, and the same 20 questions and
+the same judge (`gpt-4o`, chosen as an independent third party) score every
+row below.
+
+| Writer | Judge (1-5) | Numeric claims grounded | Refusal accuracy | Answered | Notes |
+|---|---|---|---|---|---|
+| Claude Sonnet 5 (reference) | 4.97 | 82/82 | 100% | 20/20 | frontier API |
+| Llama-3.1-8B, untuned | 3.84 | 1/1 | — | — | ignores the format, one claim in 20 answers |
+| + QLoRA v1 (LoRA adapter on TGI) | 4.75 | 3/5 | 88% | 17/20 | 3 SageMaker 60 s timeouts |
+| + QLoRA v1, merged, fp32 merge, TGI | 4.78 | 45/45 | 100% | 20/20 | 0 timeouts |
+| **+ QLoRA v2, merged, TGI** | **4.83** | 43/45 | 95% | 20/20 | production writer |
+| + QLoRA v2, Triton + vLLM, no grammar | 4.81 | 35/35 | 100% | 17/20 | 3 structurally invalid answers |
+| + QLoRA v2, Triton + vLLM, JSON grammar | 4.83 | 39/40 | 95% | 20/20 | 0 invalid answers |
+
+How the training set was made: the Phase 3 graph answered ~1,100 generated
+questions with a strong open-weight teacher (Kimi K2.5 on Bedrock), and only
+answers that passed the compliance gate — every figure grounded, every
+citation valid — became training examples. v1 taught the format and the
+refusal boundary but produced few numeric claims (the teacher averaged 1.7
+per answer and the student copied it). v2 regenerated the set with a prompt
+that demands a tagged claim for every figure stated, plus 122 "not in any
+filing" refusals; the compliance node now also rejects answers that state a
+figure without claiming it. Training: 4-bit NF4 base, LoRA r=16 on all seven
+projections (0.52% of parameters), loss on the completion only, 3 epochs,
+best checkpoint by eval loss. v2 ran 2 h on one `ml.g6e.2xlarge`.
+
+What the 8B model gives up against Sonnet: 0.14 judge points, one missed
+refusal (it computed a CAGR the sources did not state — exactly the failure
+the compliance gate exists for, and it was caught there), and about half the
+numeric claims per answer. What it gains: a self-hosted writer at ~$1.2/hour
+on one A10G with no per-token cost, weights that stay in the account, and a
+serving path that can be load-tested and tuned.
+
+Serving (Phase 5) in three steps, each verified on the same 20 questions:
+
+1. **Merge** the adapter into the base weights (fp32 merge, cast to bf16),
+   shipping the base model's own config and tokenizer files. A wrong
+   `rope_scaling` spelling from a newer `transformers` silently disabled
+   Llama 3.1's long-context RoPE on the server and produced word salad above
+   ~4k tokens; the eval caught it, the merge script now guards against it.
+2. **TGI** on SageMaker for the merged model — the boring, reliable path, and
+   the fastest single-stream decode measured (p50 12.9 s per answer).
+3. **Triton + vLLM** as a bring-your-own-container (NVIDIA's `tritonserver
+   25.04-vllm` image plus a SageMaker `serve` entrypoint, built by CodeBuild
+   inside AWS so the 11 GB image never touches a laptop). Triton's SageMaker
+   handler refuses vLLM's streaming (decoupled) model, so a small Python
+   BLS model fronts it and returns one response. Constrained JSON decoding
+   goes through vLLM's guided decoding; measured at zero overhead once the
+   grammar is compiled. Same judge score as TGI, p50 18.3 s.
+
+Two serving lessons that cost real time:
+
+- **SageMaker's default GPU host image ships NVIDIA driver 470.** CUDA
+  12.8+ containers cannot run on it, and no forward-compatibility package
+  supports that branch any more. Three of four hosts across two regions
+  failed this way before the cause was found. The fix is one field —
+  `InferenceAmiVersion` — pinning the driver-580 image, now set on every
+  endpoint. AWS's own TGI image never hit this because it is built on CUDA
+  12.4, which still has a compat path.
+- **Without a grammar, 3 of 20 answers were structurally invalid** (missing
+  a required key). The user's rule was "keep the grammar unless there is
+  evidence it is not needed"; the evidence said keep it.
+
+Load test (Phase 5.4), one A10G, real ~6.5k-token prompts: 26 tok/s for a
+single stream, 63 tok/s at four concurrent requests with p50 still 22 s,
+71 tok/s at eight with one request crossing SageMaker's 60 s limit. One
+A10G is a four-analyst machine; full table in `docs/SAGEMAKER.md` §8.
+
 ### Model and cost posture
 
 - **Answering:** Claude Sonnet 5. Measured against Opus 5 on the same set:
@@ -232,8 +305,31 @@ rather than pulling twelve chunks nobody reads.
   applied quota is **60 requests/minute against a 6,000 default and is marked
   non-adjustable**, which is why a full re-index takes hours. The token quota
   was not reduced — the system is request-rate limited, not token limited.
-- **Judging:** same model as answering by default, overridable via
-  `FINSIGHT_JUDGE_MODEL`. This is a biased instrument and is documented as such.
+- **Judging:** `gpt-4o` via `FINSIGHT_JUDGE_MODEL` -- a different provider
+  from every writer under test, which is the strongest independence available.
+  The default (grade with the answer model) is a biased instrument and is
+  documented as such.
+
+### Cost per query (Phase 6)
+
+Every model call in the graph is recorded with the node that made it, its
+tokens, latency and price (`finsight/observability`). API models are priced
+per token; the self-hosted writer is priced as the slice of the instance-hour
+it occupied, which is the honest single-user upper bound. Same 20 questions:
+
+| Writer | $ / query | Where the money goes |
+|---|---|---|
+| Claude Sonnet 5 | **0.041** | 93% the writer call (~11k input tokens of sources), 5% the router |
+| Llama-3.1-8B v2 on TGI, one A10G | **0.010** | GPU-seconds (p50 13 s x $1.70/h) + a Sonnet router call |
+| Llama-3.1-8B v2 on Triton + vLLM | 0.012 | same, p50 18 s; ~0.004 at four concurrent users |
+| A refusal (router only) | 0.002 | no retrieval, no writer |
+
+The number that decides whether self-hosting pays: the GPU bills **$1.70 an
+hour whether or not anyone asks anything** -- about $1,240 a month always-on.
+At Sonnet's $0.041 a query that is the price of ~40 questions an hour. Below
+that load, the API is cheaper; above it, the fine-tuned model is, and the gap
+widens with concurrency. `finsight ask` prints the per-node breakdown and
+`finsight eval` stores `cost_usd` and the call records on every row.
 
 ---
 
@@ -248,39 +344,31 @@ rather than pulling twelve chunks nobody reads.
   questions: 1 of 12 retrieved chunks cited. `retrieval_top_k=12` is
   over-retrieving, and that is where the input-token bill goes.
 
-### Phase 2 — fine-tuning
+### Phases 2 and 5 — done
 
-The fine-tuned Llama-3.1-8B **replaces the writer node**: the component that
-turns sources into a cited, schema-conforming answer. That is what LoRA teaches
-well — fixed output format, citation convention, domain register, refusal
-boundary. It does not teach the reading comprehension behind a 100% grounding
-rate, so the honest expected result is *below* the Sonnet baseline on quality
-and far below on cost.
+See *Self-hosted writer* above. The one open idea from v2's misses is a v3
+data pass: always emit an explicit empty `numeric_claims` list, and add
+refusal examples for questions that would need a computed figure (CAGR,
+ratios) the sources do not state.
 
-The framing that makes that a win: *retained X% of baseline grounding at Y% of
-per-query cost, with no third-party API in the serving path.* Cost, latency,
-data residency, and control are why anyone self-hosts an 8B model when a
-frontier API exists.
+### Phase 6 — observability (done)
 
-The strongest training set is the system itself. Rather than fine-tuning on
-public benchmarks alone, generate `(question, sources, grounded answer)` triples
-from the existing 13,236 chunks, then filter them through the grounding checker
-so **only verified-grounded examples become training data** — an on-domain,
-correctly formatted, machine-validated distillation set.
+Three views of the same system, each answering a different question:
 
-### Phase 5 — serving
-
-Merge the LoRA, optimise with vLLM or TensorRT-LLM, package for Triton, deploy
-as a SageMaker real-time endpoint, load test. The eval harness measures the
-served model through the same 20 questions, so the deployment is verified, not
-assumed.
-
-### Phase 6 — observability
-
-Langfuse or Phoenix for trace-level visibility into the graph, CloudWatch for
-endpoint latency and error rate, and a cost-per-query view. Real teams are
-judged on $/query; the token accounting already recorded per eval run is the
-seed of that dashboard.
+- **What did this answer cost, and where did the time go?**
+  `finsight/observability`: one record per model call (node, model, tokens,
+  latency, $), collected per question through a context variable, shown by
+  `finsight ask` and stored on every eval row. See *Cost per query* above.
+- **What happened inside one question?** Langfuse: one trace per `ask`, a
+  span per graph node (retriever, tool, guardrail typed accordingly), a
+  generation per model call with prompt, output, usage and cost. Enabled by
+  three `LANGFUSE_*` keys; the SDK is not imported without them and a
+  tracing failure never fails an answer.
+- **Is the serving path healthy right now?** A CloudWatch dashboard
+  (`scripts/aws/cloudwatch_dashboard.py`): endpoint p50/p95 latency against
+  the 60 s invoke limit, invocations and 4XX/5XX, GPU utilisation and
+  memory, Bedrock invocations, tokens and throttles per model. Two alarms:
+  any 5XX in five minutes, and p95 latency above 50 s.
 
 ### Known gaps
 

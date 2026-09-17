@@ -9,8 +9,11 @@ Built on real SEC EDGAR data for 25 companies across six sectors: filing text
 in pgvector for retrieval, tagged XBRL facts in relational tables for
 arithmetic, Claude on Amazon Bedrock for synthesis.
 
-**Status: Phases 0, 1, 3, 4 complete** (ingestion, RAG, grounded Q&A, evaluation
-harness). See [Roadmap](#roadmap).
+**Status: all six phases complete** — ingestion, RAG, the multi-agent graph,
+the eval harness, a QLoRA fine-tune of Llama-3.1-8B that replaces Claude as
+the writer, that model served on SageMaker via TGI and via Triton + vLLM, and
+cost/trace/health observability. See [Self-hosted writer](#self-hosted-writer),
+[Observability](#observability) and [Roadmap](#roadmap).
 
 ---
 
@@ -218,6 +221,58 @@ number it reports is a floor, not a ceiling.
 
 ---
 
+## Self-hosted writer
+
+The writer node — the one call that reads sources and writes the answer — can
+be Claude or a fine-tuned Llama-3.1-8B, switched by `FINSIGHT_WRITER_PROVIDER`.
+Same 20 questions, same independent judge (`gpt-4o`):
+
+| Writer | Judge (1-5) | Claims grounded | Answered |
+|---|---|---|---|
+| Claude Sonnet 5 | 4.97 | 82/82 | 20/20 |
+| Llama-3.1-8B, untuned | 3.84 | 1/1 | — |
+| Llama-3.1-8B + QLoRA v2, served on TGI | **4.83** | 43/45 | 20/20 |
+| Llama-3.1-8B + QLoRA v2, served on Triton + vLLM, JSON grammar | 4.83 | 39/40 | 20/20 |
+
+The training set is the system's own output: the graph answered ~1,100
+generated questions with an open-weight teacher, and only answers that
+passed the compliance gate became examples. Training was QLoRA (4-bit base,
+LoRA r=16, 0.52% of parameters) on one `ml.g6e.2xlarge` for two hours. The
+adapter is merged into the base weights for serving. Both serving paths were
+verified on the eval, not assumed; the Triton path is a bring-your-own
+container built by CodeBuild, with a Python BLS front so SageMaker's
+non-streaming handler can talk to vLLM.
+
+Details, failure modes and the load test: `docs/ARCHITECTURE.md` and
+`docs/SAGEMAKER.md`.
+
+---
+
+## Observability
+
+Every answer knows what it cost. `finsight ask` ends with a per-node table:
+
+```
+Cost by node
+| Node     | Model                 | Calls | In     | Out   | ms     | $      |
+| route    | claude-sonnet-5       | 1     | 678    | 52    | 2,640  | 0.0019 |
+| retrieve | amazon.titan-embed-…  | 1     | 18     | 0     | 702    | 0.0000 |
+| write    | claude-sonnet-5       | 1     | 11,600 | 1,499 | 36,452 | 0.0382 |
+```
+
+and `finsight eval` stores the same records on every row, so the scorecard
+reports cost per query beside the judge score. On the 20-question set: Sonnet
+5 as writer $0.041 a question; the fine-tuned 8B on one A10G $0.010 — but the
+GPU bills $1.70 an hour idle or not, so self-hosting only wins above ~40
+questions an hour.
+
+Set the three `LANGFUSE_*` keys and every question also becomes a Langfuse
+trace (root → node spans → generations with prompt, output, tokens, $).
+`scripts/aws/cloudwatch_dashboard.py` creates the CloudWatch dashboard and
+alarms for the serving path.
+
+---
+
 ## Design decisions
 
 **Local Postgres, not RDS, during development.** The schema and connection are
@@ -286,9 +341,9 @@ eval_data/
 | 1 | RAG MVP, grounded Q&A, eval harness | done |
 | 3 | LangGraph multi-agent: router, retrieval, calculation, compliance, writer | done |
 | 4 | Guardrail agent + full eval suite (RAGAS, numeric accuracy, LLM-judge) | done |
-| 2 | SFT dataset from the graph (pilot done) + QLoRA fine-tune of Llama-3.1-8B on SageMaker | next |
-| 5 | Merge LoRA, vLLM/TensorRT-LLM, Triton on a SageMaker endpoint | |
-| 6 | Langfuse tracing, Model Monitor, CloudWatch, cost per query | |
+| 2 | Self-distilled SFT set from the graph + QLoRA fine-tune of Llama-3.1-8B on SageMaker | done (v2 in production) |
+| 5 | Merge LoRA, serve on SageMaker: TGI, then Triton + vLLM (BYOC); load test | done |
+| 6 | Cost per query, Langfuse tracing, CloudWatch dashboard + alarms | done |
 
 ---
 

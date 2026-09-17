@@ -7,6 +7,9 @@ boto3>=1.40.0
 # Agent orchestration (Phase 3)
 langgraph>=1.2
 
+# Observability (Phase 6): one trace per question when LANGFUSE_* keys are set
+langfuse>=4.0
+
 # Data store
 psycopg[binary]>=3.2
 pgvector>=0.3.0

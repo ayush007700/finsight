@@ -1,0 +1,42 @@
+#!/bin/bash
+# SageMaker entrypoint: start Triton in SageMaker mode on port 8080.
+#
+# --allow-sagemaker    serve /ping and /invocations on the SageMaker port
+# --allow-http/grpc    off: SageMaker only talks to 8080
+# --allow-metrics      Prometheus metrics on :8002 (scraped in Phase 5.4)
+# --model-repository   where SageMaker unpacked the S3 prefix
+set -euo pipefail
+
+MODEL_REPO=${SAGEMAKER_MODEL_REPOSITORY:-/opt/ml/model}
+PORT=${SAGEMAKER_BIND_TO_PORT:-8080}
+
+echo "[serve] model repository: $MODEL_REPO"
+ls -la "$MODEL_REPO" || true
+
+# xgrammar JIT-compiles its token-mask CUDA kernel (torch cpp_extension) on
+# the first guided request. Compiling for every arch took >60 s and the
+# request hit SageMaker's invoke timeout. Two fixes: compile only for the
+# GPUs we deploy on (A10G 8.6, L4/L40S 8.9), and send one tiny guided
+# request ourselves as soon as Triton is up, so no user request pays it.
+export TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST:-"8.6;8.9"}
+
+warmup() {
+  until curl -sf "http://localhost:$PORT/ping" >/dev/null 2>&1; do sleep 5; done
+  local t0=$SECONDS
+  curl -s -X POST "http://localhost:$PORT/invocations" \
+    -H 'Content-Type: application/json' \
+    --data-binary @/usr/local/share/finsight/warmup.json >/dev/null 2>&1 || true
+  echo "[serve] grammar warm-up finished in $((SECONDS - t0)) s"
+}
+warmup &
+
+exec tritonserver \
+  --model-repository="$MODEL_REPO" \
+  --allow-sagemaker=true \
+  --sagemaker-port="$PORT" \
+  --allow-http=false \
+  --allow-grpc=false \
+  --allow-metrics=true \
+  --metrics-port=8002 \
+  --log-verbose=0 \
+  --exit-on-error=true

@@ -49,6 +49,11 @@ class RunSummary:
     latencies_ms: list[int] = field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
+    cost_usd: float = 0.0
+
+    @property
+    def cost_per_query_usd(self) -> float | None:
+        return self.cost_usd / self.questions if self.questions else None
 
     @property
     def grounding_rate(self) -> float | None:
@@ -102,6 +107,8 @@ class RunSummary:
             "p50_latency_ms": self.p50_latency_ms,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
+            "cost_usd": round(self.cost_usd, 6),
+            "cost_per_query_usd": round(self.cost_per_query_usd, 6) if self.cost_per_query_usd is not None else None,
         }
 
 
@@ -139,8 +146,8 @@ def _record(run_id: int, spec: dict, answer: Answer, scores: AnswerScores, judge
             """
             INSERT INTO eval_results
                 (run_id, question_id, question, answer, scores,
-                 latency_ms, input_tokens, output_tokens)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                 latency_ms, input_tokens, output_tokens, cost_usd, calls)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 run_id,
@@ -157,6 +164,8 @@ def _record(run_id: int, spec: dict, answer: Answer, scores: AnswerScores, judge
                 answer.latency_ms,
                 answer.input_tokens,
                 answer.output_tokens,
+                answer.cost_usd,
+                json.dumps([c.as_dict() for c in answer.calls]),
             ),
         )
 
@@ -242,6 +251,7 @@ def run_eval(
         summary.latencies_ms.append(answer.latency_ms)
         summary.input_tokens += answer.input_tokens
         summary.output_tokens += answer.output_tokens
+        summary.cost_usd += answer.cost_usd
 
         _record(run_id, spec, answer, scores, judged)
         if progress:

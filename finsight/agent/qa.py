@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Sequence
 
 from finsight.agent.llm import LLMResponse, complete
+from finsight.observability.trace import collect_calls, in_node
 from finsight.rag.retriever import RetrievedChunk, format_context, search
 
 SYSTEM_PROMPT = """\
@@ -40,6 +41,7 @@ missing rather than doing the arithmetic yourself.
 plainly what is missing. An incomplete answer that names its gap is correct; a \
 confident answer that fills the gap from memory is a failure.
 - Prefer the most recent filing when sources disagree, and say that you did.
+- List every figure you state in numeric_claims, copied exactly as it appears in the source (e.g. "46.2%", "$391.0 billion"), with the source index. An answer that states a number without listing it is incomplete. Quote the source's figures rather than a difference or ratio you worked out from them.
 
 Boundary:
 - You do not give investment advice. Questions asking whether to buy, sell, or \
@@ -110,6 +112,10 @@ class Answer:
     latency_ms: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    # Phase 6: dollars for this answer and the per-call records behind it.
+    cost_usd: float = 0.0
+    calls: list = field(default_factory=list)
+    trace_url: str | None = None
 
     def citations(self) -> list[RetrievedChunk]:
         """The retrieved chunks the answer actually cited."""
@@ -140,6 +146,18 @@ def ask(
     fiscal_years: Sequence[int] | None = None,
     effort: str = "high",
 ) -> Answer:
+    """Single-agent path (Phase 1). Records every model call so its cost sits
+    beside the graph's in the same eval table."""
+    with collect_calls(question) as calls, in_node("single"):
+        answer = _ask(question, top_k, tickers, forms, fiscal_years, effort)
+        calls.output = answer.answer  # while the trace is still open
+    answer.calls = calls
+    answer.cost_usd = sum(c.cost_usd for c in calls)
+    answer.trace_url = calls.trace_url
+    return answer
+
+
+def _ask(question, top_k, tickers, forms, fiscal_years, effort) -> Answer:
     started = time.perf_counter()
 
     chunks = search(

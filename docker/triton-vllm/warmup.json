@@ -1,0 +1,24 @@
+{
+  "inputs": [
+    {
+      "name": "text_input",
+      "shape": [
+        1
+      ],
+      "datatype": "BYTES",
+      "data": [
+        "Reply with JSON."
+      ]
+    },
+    {
+      "name": "sampling_parameters",
+      "shape": [
+        1
+      ],
+      "datatype": "BYTES",
+      "data": [
+        "{\"max_tokens\": 8, \"temperature\": 0, \"guided_decoding\": \"{\\\"json\\\": {\\\"type\\\": \\\"object\\\", \\\"properties\\\": {\\\"hi\\\": {\\\"type\\\": \\\"string\\\"}}, \\\"required\\\": [\\\"hi\\\"]}}\"}"
+      ]
+    }
+  ]
+}

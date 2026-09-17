@@ -277,22 +277,39 @@ apply and the model is seeing raw JSON.
 
 The adapter lands in S3 as `model.tar.gz`. To score it on the same 20 questions:
 
-1. **Deploy** — a real-time endpoint using a Large Model Inference container
-   (vLLM or TGI backed), loading base + adapter.
-2. **Point FinSight at it** — the writer calls whatever `complete()` resolves,
-   so the clean seam is a provider branch in `finsight/agent/llm.py` that
-   targets a SageMaker endpoint. The graph, metrics, and harness stay unchanged.
-3. **Run** `finsight eval --engine graph --judge --label phase2-llama`.
-4. **Delete the endpoint.** It bills per hour, idle or not.
+```bash
+finsight endpoint-up --name finsight-v2 --engine tgi --adapter-s3 s3://.../adapters/v2/
+FINSIGHT_WRITER_PROVIDER=sagemaker FINSIGHT_WRITER_MODEL=finsight-v2   finsight eval --engine graph --judge --label phase2-llama-v2
+finsight endpoint-down --name finsight-v2
+finsight aws-status          # must print "endpoints none"
+```
 
-Because both engines return the same `Answer`, the tuned model's scorecard sits
-directly beside the Sonnet baseline in `eval_runs`.
+The writer calls whatever `complete()` resolves, so the SageMaker provider in
+`finsight/agent/llm.py` is the only seam; the graph, metrics and harness are
+unchanged and the tuned model's scorecard sits beside the Sonnet baseline in
+`eval_runs`.
 
-**Expect it to score lower.** LoRA teaches format, citation convention, register
-and refusal boundary. It does not teach the reading comprehension behind a 100%
-grounding rate. The honest claim is *retained X% of baseline grounding at Y% of
-per-query cost, self-hosted* — cost, latency, and control are why anyone
-self-hosts an 8B model when a frontier API exists.
+What actually happened, in order:
+
+| Run | Judge | Notes |
+|---|---|---|
+| Untuned Llama-3.1-8B | 3.84 | ignores the output format |
+| v1 adapter, TGI | 4.75 | 17/20 answered; 3 hit SageMaker's 60 s invoke timeout |
+| v1 merged (fp32), TGI | 4.78 | 0 timeouts, 45/45 claims grounded |
+| **v2 merged, TGI** | **4.83** | production writer; p50 12.9 s |
+| v2 merged, Triton + vLLM, grammar on | 4.83 | p50 18.3 s; see §8 |
+| Claude Sonnet 5 | 4.97 | reference |
+
+Three things that bit, so you do not have to rediscover them:
+
+- **`transformers` 5 renamed `rope_scaling` to `rope_parameters`.** A merged
+  checkpoint saved by it loads on TGI without Llama 3.1's long-context RoPE
+  and produces word salad above ~4k tokens. `merge.py` now ships the base
+  model's original `config.json` and tokenizer files.
+- **PEFT 0.20 writes adapter keys older PEFT rejects** (`alora_invocation_tokens`
+  and friends). Strip them from `adapter_config.json` before TGI 3.0 loads it.
+- **SageMaker's `InvokeEndpoint` has a hard 60 s limit.** Long answers through
+  a LoRA adapter on TGI crossed it; the merged model does not.
 
 ---
 
@@ -313,3 +330,97 @@ finsight aws-status     # live endpoints + in-progress training jobs
 
 Run that after every session. It is the single highest-value habit in this
 whole document.
+
+---
+
+## 8. Serving with Triton + vLLM (Phase 5)
+
+`finsight endpoint-up --engine triton` deploys a bring-your-own container:
+NVIDIA's `tritonserver:25.04-vllm-python-py3` plus a `serve` script that
+starts Triton with `--allow-sagemaker=true` (`docker/triton-vllm/`). The image
+is built by a CodeBuild project inside AWS (`buildspec.yml`) and pushed to
+ECR, so the 11 GB image never crosses a home connection.
+
+The model repository in S3 (`finsight triton-repo` writes it) has two models:
+
+- `finsight` — the vLLM backend. It is always *decoupled* (streams tokens),
+  and Triton's SageMaker handler refuses decoupled models.
+- `finsight_sync` — a Python BLS model in front of it. It calls `finsight`
+  in-process, drains the stream, and returns one `text_output`. It is what
+  `SAGEMAKER_TRITON_DEFAULT_MODEL_NAME` points at.
+
+The client sends KServe v2 JSON; the JSON grammar rides in
+`sampling_parameters.guided_decoding` as a JSON *string*. Keep it: without
+it 3 of 20 answers were structurally invalid.
+
+### The driver trap
+
+Three of the first four endpoints (both regions, two instance types) crashed
+with:
+
+```
+This container was built for NVIDIA Driver Release 575.51 or later, but
+version 470.256.02 was detected and compatibility mode is UNAVAILABLE.
+```
+
+SageMaker's **default** GPU host image ships driver 470. The 470 branch is
+end-of-life, so no CUDA forward-compatibility package bridges it; a CUDA 12.8
+container simply cannot start there. AWS's own TGI image never shows this
+because it is built on CUDA 12.4, which still has a compat path.
+
+The fix is one field on the endpoint variant, now set for every endpoint in
+`finsight/finetune/endpoint.py`:
+
+```python
+"InferenceAmiVersion": "al2023-ami-sagemaker-inference-gpu-4-1",  # driver 580
+"VariantInstanceProvisionTimeoutInSeconds": 3600,  # retry capacity for 1 h
+```
+
+Pinning instance types, which is what it looked like for a day, was never the
+cause.
+
+### Grammar backend
+
+`model.json` sets `guided_decoding_backend: xgrammar`. vLLM 0.8 silently
+falls back to outlines if the schema uses `enum`, `pattern` or numeric
+ranges — the client therefore sends a copy of the schema with those keywords
+removed (`_grammar_schema` in `llm.py`) and validates the full schema itself.
+outlines cost 76 s to compile the grammar on first use and ~10 s per call
+after; xgrammar and warm outlines both measured within noise of unconstrained
+decoding.
+
+### Load test
+
+`python scripts/load_test.py finsight-triton-v2 --engine triton` fires real
+eval prompts (~6.5k input tokens, 300–900 output tokens) at fixed
+concurrency and reports throughput and latency percentiles.
+
+One `ml.g5.2xlarge` (A10G 24 GB), merged Llama-3.1-8B bf16, vLLM 0.8.1,
+xgrammar-constrained JSON, 16 requests per level, 2026-09-17:
+
+| Concurrency | req/s | tok/s | p50 | p95 | Succeeded |
+|---|---|---|---|---|---|
+| 1 | 0.05 | 26 | 17.5 s | 36.3 s | 16/16 |
+| 2 | 0.09 | 42 | 17.3 s | 44.3 s | 16/16 |
+| 4 | 0.13 | 63 | 21.7 s | 53.3 s | 16/16 |
+| 8 | 0.15 | 71 | 33.0 s | 59.2 s | 15/16 (one 60 s timeout) |
+
+Read it as: continuous batching gives 2.7x the tokens per second of a single
+stream, and up to four concurrent analysts see almost no extra latency.
+Past that the GPU is decoding for eight and every request slows until some
+cross the 60 s limit. For this workload one A10G is a four-user machine;
+more users means more instances (autoscaling on `InvocationsPerInstance`),
+not more concurrency per instance.
+
+The first run failed above concurrency 1: the BLS front had one instance and
+a synchronous `execute()`, so requests were served one at a time and the
+queued ones crossed SageMaker's 60 s invoke limit ("server error (0)" with
+nothing in the container log). `finsight_sync/config.pbtxt` now runs eight
+instances so vLLM sees concurrent requests and batches them.
+
+What the ceiling is: at ~6.5k input tokens the KV cache on one A10G holds
+about three requests of that size (vLLM logs "Maximum concurrency … 2.99x"),
+and every request must finish inside 60 s. Higher throughput on this
+hardware means shorter contexts, streaming responses
+(`InvokeEndpointWithResponseStream`), or SageMaker Asynchronous Inference —
+not more concurrency.

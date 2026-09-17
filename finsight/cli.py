@@ -177,8 +177,20 @@ def ask(
 
     console.print(
         f"[dim]{result.latency_ms} ms · {result.input_tokens} in / "
-        f"{result.output_tokens} out tokens · {len(result.chunks)} chunks retrieved[/]"
+        f"{result.output_tokens} out tokens · {len(result.chunks)} chunks retrieved · "
+        f"${result.cost_usd:.4f}[/]"
     )
+    if result.calls:
+        from finsight.observability.trace import summarize
+
+        table = Table("Node", "Model", "Calls", "In", "Out", "ms", "$", title="Cost by node", title_justify="left")
+        for node, row in summarize(result.calls)["by_node"].items():
+            table.add_row(node, row["model"].split("/")[-1][:40], str(row["calls"]),
+                          f"{row['input_tokens']:,}", f"{row['output_tokens']:,}",
+                          f"{row['latency_ms']:,}", f"{row['cost_usd']:.4f}")
+        console.print(table)
+    if result.trace_url:
+        console.print(f"[dim]trace: {result.trace_url}[/]")
 
 
 @app.command()
@@ -284,36 +296,14 @@ def run_evaluation(
             )
     table.add_row("p50 latency", f"{summary.p50_latency_ms:,} ms" if summary.p50_latency_ms else "n/a")
     table.add_row("tokens", f"{summary.input_tokens:,} in / {summary.output_tokens:,} out")
+    if summary.cost_per_query_usd is not None:
+        table.add_row("cost per query", f"${summary.cost_per_query_usd:.4f}  (run ${summary.cost_usd:.2f})")
     if summary.errors:
         table.add_row("errors", str(summary.errors))
     console.print(table)
 
 
-# First-party list prices, $ per million tokens (input, output). Bedrock
-# charges similar figures through AWS Marketplace; close enough for a budget
-# line. Unknown models fall back to Sonnet 5 rates.
-_PRICES = {
-    "sonnet-5": (2.0, 10.0),
-    "sonnet-4-6": (3.0, 15.0),
-    "sonnet-4-5": (3.0, 15.0),
-    "opus-4-6": (5.0, 25.0),
-    "opus-5": (5.0, 25.0),
-    "haiku-4-5": (1.0, 5.0),
-    # Amazon Nova, Bedrock list prices.
-    "nova-premier": (2.5, 12.5),
-    "nova-2-lite": (0.33, 2.75),
-    "kimi-k2.5": (0.6, 2.5),
-    "deepseek.v3.2": (0.6, 1.7),
-    "nova-pro": (0.8, 3.2),
-    "nova-lite": (0.06, 0.24),
-}
-
-
-def _price_per_mtok(model: str) -> tuple[float, float]:
-    for key, rates in _PRICES.items():
-        if key in model:
-            return rates
-    return _PRICES["sonnet-5"]
+from finsight.observability.cost import token_price as _price_per_mtok  # noqa: E402
 
 
 @app.command("dataset")
@@ -348,7 +338,7 @@ def build_dataset(
 
     table = Table("Metric", "Value", title=f"SFT set: {path}", title_justify="left")
     table.add_row("teacher", teacher)
-    table.add_row("examples written", str(stats.kept + stats.refusals))
+    table.add_row("examples written", str(stats.kept + stats.refusals + stats.out_of_index))
     table.add_row("  distilled", str(stats.kept))
     table.add_row("  refusal boundary", str(stats.refusals))
     table.add_row("candidates generated", str(stats.generated))
@@ -360,6 +350,8 @@ def build_dataset(
     table.add_row("  dropped, bad citations", str(stats.rejected_citations))
     table.add_row("  dropped, empty/failed", str(stats.rejected_empty))
     table.add_row("  dropped, declined over cap", str(stats.rejected_declined))
+    table.add_row("  dropped, numbers w/o claims", str(stats.rejected_no_claims))
+    table.add_row("  out-of-index refusals", str(stats.out_of_index))
     table.add_row("  kept context declines", str(stats.declined))
     table.add_row("tokens", f"{stats.input_tokens:,} in / {stats.output_tokens:,} out")
     table.add_row("teacher cost", f"${cost:.2f}")
@@ -404,6 +396,21 @@ def train(
     console.print("  status:  finsight train-status " + job)
 
 
+@app.command()
+def merge(
+    adapter_s3: str = typer.Option("s3://finsight-ml-613926938793/adapters/v1", help="S3 prefix of the LoRA adapter."),
+    out_version: str = typer.Option("v1", help="Merged checkpoint goes to s3://<bucket>/models/<out_version>/"),
+    instance_type: str = typer.Option("ml.m5.4xlarge"),
+) -> None:
+    """Fold the LoRA adapter into the base weights on a CPU instance (Phase 5.1)."""
+    from finsight.finetune.sagemaker_job import launch_merge
+
+    settings = get_settings()
+    job = launch_merge(adapter_s3, out_version, instance_type=instance_type, hf_token=settings.hf_token)
+    console.print(f"[green]launched[/] {job}  ({settings.aws_region}, {instance_type})")
+    console.print("  tail:  python scripts/aws/tail_training.py " + job)
+
+
 @app.command("train-status")
 def train_status(job_name: str = typer.Argument(...)) -> None:
     """Status, billable time, and artifact location of a training job."""
@@ -419,20 +426,36 @@ def endpoint_up(
     name: str = typer.Option("finsight-llama-base", help="Endpoint name (also the Model/EndpointConfig name)."),
     model_id: str = typer.Option("meta-llama/Llama-3.1-8B-Instruct"),
     adapter_s3: str = typer.Option("", help="S3 prefix holding a LoRA adapter to load on top of the base."),
-    instance_type: str = typer.Option("ml.g5.2xlarge"),
+    instance_type: str = typer.Option("", help="Pin one type; empty = pool of single-GPU types, first with capacity wins."),
+    engine: str = typer.Option("tgi", help="'tgi' (Hub weights + optional adapter), 'vllm' (LMI, merged checkpoint), or 'triton' (model repository)."),
+    model_s3: str = typer.Option("", help="Merged checkpoint prefix (vllm/tgi) or model repository prefix (triton)."),
 ) -> None:
-    """Deploy Llama behind a SageMaker endpoint (TGI). Bills per hour until endpoint-down."""
+    """Deploy Llama behind a SageMaker endpoint. Bills per hour until endpoint-down."""
     from finsight.finetune.endpoint import deploy
 
-    console.print(f"deploying [bold]{name}[/] on {instance_type} ... (10-20 min)")
-    s = deploy(name, model_id=model_id, adapter_s3=adapter_s3 or None, instance_type=instance_type)
+    console.print(f"deploying [bold]{name}[/] ({engine}) on {instance_type or 'instance pool'} ... (10-20 min)")
+    s = deploy(name, model_id=model_id, adapter_s3=adapter_s3 or None, instance_type=instance_type,
+               engine=engine, model_s3=model_s3 or None)
     colour = "green" if s.status == "InService" else "red"
     console.print(f"[{colour}]{s.status}[/] {s.name} ({s.instance})")
     if s.failure:
         console.print(f"  {s.failure}")
     if s.status == "InService":
-        console.print(f"  use it:  FINSIGHT_WRITER_PROVIDER=sagemaker FINSIGHT_WRITER_MODEL={name}")
+        console.print(f"  use it:  FINSIGHT_WRITER_PROVIDER=sagemaker FINSIGHT_WRITER_MODEL={name} FINSIGHT_SAGEMAKER_ENGINE={engine}" + (" FINSIGHT_SAGEMAKER_ADAPTER=finsight" if adapter_s3 else ""))
         console.print(f"  stop it: finsight endpoint-down --name {name}")
+
+
+@app.command("triton-repo")
+def triton_repo(
+    model_s3: str = typer.Option(..., help="Merged checkpoint prefix to serve."),
+    version: str = typer.Option("v2", help="Repository version prefix: s3://<bucket>/triton/<version>/"),
+) -> None:
+    """Build the Triton model repository (config.pbtxt, model.json, weights) in S3."""
+    from finsight.finetune.triton import build_repository
+
+    repo = build_repository(model_s3, version)
+    console.print(f"repository: {repo}")
+    console.print(f"  deploy:  finsight endpoint-up --name finsight-triton-{version} --engine triton --model-s3 {repo}")
 
 
 @app.command("endpoint-down")

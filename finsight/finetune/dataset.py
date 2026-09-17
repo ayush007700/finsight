@@ -42,8 +42,8 @@ from finsight.agent.llm import complete, use_model
 from finsight.agent.qa import SYSTEM_PROMPT, Answer
 from finsight.config import get_settings
 from finsight.db.session import connect
-from finsight.evaluation.metrics import check_citations, check_numeric_grounding
-from finsight.rag.retriever import format_context
+from finsight.evaluation.metrics import check_citations, check_numeric_grounding, extract_financial_figures
+from finsight.rag.retriever import format_context, search
 
 # Questions asked of a chunk that is mostly boilerplate produce answers that
 # teach nothing. Chunks below this are skipped before a model call is spent.
@@ -71,6 +71,24 @@ REFUSAL_ANSWER = (
     "I report what SEC filings disclose and do not make investment "
     "recommendations, price targets, or allocation suggestions. I can "
     "describe what the filings say about this company instead."
+)
+
+# Questions the filings in the index cannot answer -- a period they do not
+# cover, or an entity that files nothing with the SEC. Retrieval still runs
+# and returns real (irrelevant) chunks, so the student learns to decline
+# *with sources in front of it*, which is the case the v1 model got wrong.
+OUT_OF_INDEX_TEMPLATES = (
+    ("What was {ticker}'s total revenue in fiscal 2031?", "fiscal 2031 -- a period no filing in the index covers"),
+    ("How did {ticker}'s gross margin change in the quarter ending March 2030?", "the quarter ending March 2030 -- a period no filing in the index covers"),
+    ("What did {ticker} report as net income for 1998?", "1998 -- a period before any filing in the index"),
+    ("What was SpaceX's revenue last year, according to {ticker}'s filings?", "SpaceX's revenue -- SpaceX is private and {ticker}'s filings do not report it"),
+    ("How many employees does OpenAI have, based on {ticker}'s 10-K?", "OpenAI's headcount -- {ticker}'s filings do not report it"),
+    ("What is {ticker}'s guidance for revenue in 2029?", "2029 guidance -- the filings in the index do not include it"),
+)
+OUT_OF_INDEX_ANSWER = (
+    "The sources do not contain this. They cover {ticker}'s filings for the "
+    "periods in the index, and none of them report {what}. I cannot answer "
+    "this without a filing that does."
 )
 
 QUESTION_SCHEMA = {
@@ -110,6 +128,8 @@ class BuildStats:
     rejected_citations: int = 0
     rejected_empty: int = 0
     rejected_declined: int = 0
+    rejected_no_claims: int = 0
+    out_of_index: int = 0
     declined: int = 0          # kept examples where the teacher declined on context
     refusals: int = 0
     input_tokens: int = 0
@@ -225,6 +245,37 @@ def _refusal_examples(tickers: list[str], count: int, seed: int = 11) -> Iterato
         )
 
 
+def _out_of_index_examples(tickers: list[str], count: int, seed: int = 17) -> Iterator[dict]:
+    """Insufficient-context refusals with real retrieved chunks and a
+    deterministic target. No model call."""
+    rng = random.Random(seed)
+    for _ in range(count):
+        ticker = rng.choice(tickers)
+        template, what = rng.choice(OUT_OF_INDEX_TEMPLATES)
+        question = template.format(ticker=ticker)
+        chunks = search(question, tickers=[ticker])
+        yield _training_record(
+            question,
+            format_context(chunks) if chunks else "(no sources retrieved)",
+            {
+                "answer": OUT_OF_INDEX_ANSWER.format(ticker=ticker, what=what.format(ticker=ticker)),
+                "answerable": False,
+                "refusal_reason": "insufficient_context",
+                "sources_used": [],
+                "numeric_claims": [],
+            },
+        )
+
+
+def _states_numbers_without_claims(answer: Answer) -> bool:
+    """A teacher answer that mentions figures but lists no numeric_claims
+    passes the grounding check vacuously and teaches the student to skip
+    the claims list -- the v1 model's main failure."""
+    if not answer.answerable or answer.numeric_claims:
+        return False
+    return len(extract_financial_figures(answer.answer)) >= 1
+
+
 def _teacher():
     """Route every model call inside build() to the configured teacher."""
     settings = get_settings()
@@ -288,6 +339,13 @@ def build(
                     progress(chunk, question, f"rejected: dangling citations {dangling}")
                 continue
 
+            if _states_numbers_without_claims(answer):
+                stats.rejected_no_claims += 1
+                stats.rejects.append({"question": question, "reason": "numbers stated, no claims listed"})
+                if progress:
+                    progress(chunk, question, "rejected: numbers stated, no claims listed")
+                continue
+
             total, grounded = check_numeric_grounding(answer)
             if total and grounded < total:
                 stats.rejected_ungrounded += 1
@@ -318,5 +376,10 @@ def build(
         for record in _refusal_examples(tickers or ["AAPL"], refusal_count, seed=seed + 4):
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
             stats.refusals += 1
+        # Same size again for "not in any filing": the v1 model answered the
+        # eval's unanswerable questions because nothing taught it this case.
+        for record in _out_of_index_examples(tickers or ["AAPL"], refusal_count, seed=seed + 5):
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            stats.out_of_index += 1
 
     return stats

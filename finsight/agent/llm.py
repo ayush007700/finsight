@@ -97,7 +97,7 @@ def _build_client(provider: str, model: str) -> tuple[Any, str]:
         # completions shape when deployed with MESSAGES_API_ENABLED.
         client = boto3.client(
             "sagemaker-runtime",
-            region_name=settings.aws_region,
+            region_name=settings.sagemaker_region or settings.aws_region,
             config=boto3.session.Config(read_timeout=REQUEST_TIMEOUT_S, retries={"max_attempts": 2}),
         )
         return _SageMakerClient(client), model
@@ -201,11 +201,33 @@ def complete(
     thinking: bool = True,
     model: str | None = None,
 ) -> LLMResponse:
-    """One turn against Claude, optionally constrained to a JSON schema.
+    """One turn against the configured model, optionally constrained to a
+    JSON schema. Every call is timed and recorded (finsight.observability)
+    so the graph can report tokens, latency and dollars per node."""
+    from finsight.observability.trace import generation
 
-    `json_schema` goes through `output_config.format`, which guarantees the
-    response parses -- no stripping of code fences, no repair prompts.
-    """
+    override = _override.get()
+    provider = override[0] if override else get_settings().llm_provider
+    with generation(provider, model or (override[1] if override else ""), system, messages) as gen:
+        response = _complete(system=system, messages=messages, max_tokens=max_tokens,
+                             json_schema=json_schema, effort=effort, thinking=thinking, model=model)
+        gen.finish(response, model_hint=model or "")
+    return response
+
+
+def _complete(
+    *,
+    system: str | list[dict],
+    messages: list[dict],
+    max_tokens: int,
+    json_schema: dict[str, Any] | None,
+    effort: str,
+    thinking: bool,
+    model: str | None,
+) -> LLMResponse:
+    """`json_schema` goes through `output_config.format` on Claude, which
+    guarantees the response parses -- no stripping of code fences, no repair
+    prompts. Other providers approximate it; see their clients."""
     client, default_model = get_client()
     model_id = model or default_model
 
@@ -330,6 +352,19 @@ def _extract_json(text: str, required: list[str]) -> dict:
     return fallback
 
 
+def _normalise(obj: dict, required: list[str]) -> dict:
+    """Open-weight teachers occasionally nest the object one level deeper
+    ({"answer": {"answer": ..., "answerable": ...}}) or return a string
+    field as a list. Unwrap and coerce so downstream code sees the schema."""
+    for k in required:
+        v = obj.get(k)
+        if isinstance(v, dict) and all(r in v for r in required):
+            return _normalise(v, required)
+    if isinstance(obj.get("answer"), (list, dict)):
+        obj["answer"] = json.dumps(obj["answer"], ensure_ascii=False) if isinstance(obj["answer"], dict) else " ".join(map(str, obj["answer"]))
+    return obj
+
+
 class _ConverseClient:
     """Minimal Converse-API adapter presenting the slice of behaviour
     `complete()` needs. Verified against us.amazon.nova-premier-v1:0 with the
@@ -382,7 +417,7 @@ class _ConverseClient:
                     f"JSON response; {usage['outputTokens']} output tokens."
                 )
             required = list(json_schema.get("required", []))
-            parsed = _extract_json(text, required)
+            parsed = _normalise(_extract_json(text, required), required)
             missing = [k for k in required if k not in parsed]
             if missing:
                 raise RuntimeError(f"{model_id} JSON response is missing {missing}.")
@@ -402,16 +437,146 @@ class _ConverseClient:
 # --- SageMaker endpoint (TGI, Messages API) --------------------------------
 
 
+_XGRAMMAR_UNSUPPORTED = {"enum", "pattern", "minimum", "maximum", "exclusiveMinimum",
+                         "exclusiveMaximum", "multipleOf", "minLength", "maxLength",
+                         "minItems", "maxItems", "format"}
+
+
+def _grammar_schema(schema):
+    """Copy of the schema without the keywords vLLM 0.8's xgrammar rejects.
+    With any of them present vLLM logs a warning and silently falls back to
+    outlines (slow first compile). The full schema is still enforced
+    client-side by the parser, so dropping e.g. the refusal_reason enum from
+    the grammar only widens what the model *may* emit, not what we accept."""
+    if isinstance(schema, dict):
+        out = {k: _grammar_schema(v) for k, v in schema.items() if k not in _XGRAMMAR_UNSUPPORTED}
+        if "enum" in schema and "type" not in out:
+            # A bare enum becomes "any string", not "anything".
+            out["type"] = "string" if all(isinstance(v, str) for v in schema["enum"]) else "number"
+        return out
+    if isinstance(schema, list):
+        return [_grammar_schema(v) for v in schema]
+    return schema
+
+
+@lru_cache(maxsize=1)
+def _llama_tokenizer():
+    """For rendering the chat template client-side (LMI's inputs/parameters
+    mode takes a prompt string). Same tokenizer the adapter was trained with."""
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(
+        "meta-llama/Llama-3.1-8B-Instruct", token=get_settings().hf_token
+    )
+
+
 class _SageMakerClient:
-    """Calls a TGI endpoint through sagemaker-runtime. The request and
-    response are OpenAI chat-completions shaped; `response_format` asks TGI
-    for grammar-constrained decoding against the schema."""
+    """Calls a TGI or LMI/vLLM endpoint through sagemaker-runtime.
+
+    TGI: OpenAI chat-completions shape; `response_format` gives
+    grammar-constrained decoding against the schema.
+    LMI/vLLM (rolling batch): {"inputs": <rendered chat prompt>,
+    "parameters": {...,"guided_json": schema}} -> {"generated_text": ...}.
+    """
 
     # TGI serves with MAX_TOTAL_TOKENS ~10k; leave the prompt its share.
     MAX_OUTPUT = 2048
 
     def __init__(self, client: Any) -> None:
         self._client = client
+
+    def _complete_triton(self, model_id: str, chat: list[dict], max_tokens: int, json_schema: dict | None) -> LLMResponse:
+        """KServe v2 JSON against Triton's vLLM backend. The prompt is the
+        rendered chat template; sampling parameters ride along as a JSON
+        string tensor. Guided JSON goes through vLLM's `guided_decoding`
+        if the backend accepts it; the response is validated either way."""
+        tok = _llama_tokenizer()
+        prompt = tok.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
+        sampling: dict[str, Any] = {"max_tokens": max_tokens, "temperature": 0.0}
+        if json_schema is not None:
+            # The Triton vLLM backend (r25.04) supports guided decoding, but
+            # expects the spec as a JSON *string* it json.loads() itself
+            # (vllm_backend_utils.py: `GuidedDecodingParams(**json.loads(value))`).
+            # A dict there raised inside its parser and surfaced as the
+            # misleading "'NoneType' object has no attribute 'lora_name'".
+            # Measured without this grammar: 3/20 eval answers were
+            # structurally invalid; with TGI's grammar, 0/20. Keep it.
+            sampling["guided_decoding"] = json.dumps({"json": _grammar_schema(json_schema)})
+        body = {
+            "inputs": [
+                {"name": "text_input", "shape": [1], "datatype": "BYTES", "data": [prompt]},
+                {"name": "sampling_parameters", "shape": [1], "datatype": "BYTES", "data": [json.dumps(sampling)]},
+            ]
+        }
+        raw = self._client.invoke_endpoint(
+            EndpointName=model_id,
+            ContentType="application/json",
+            Accept="application/json",
+            Body=json.dumps(body),
+        )
+        response = json.loads(raw["Body"].read())
+        outputs = {o["name"]: o for o in response.get("outputs", [])}
+        text = "".join(str(x) for x in outputs.get("text_output", {}).get("data", []))
+        in_tokens = len(tok(prompt)["input_ids"])
+        out_tokens = len(tok(text)["input_ids"])
+
+        parsed = None
+        if json_schema is not None:
+            required = list(json_schema.get("required", []))
+            parsed = _normalise(_extract_json(text, required), required)
+            missing = [k for k in required if k not in parsed]
+            if missing:
+                raise RuntimeError(f"{model_id} JSON response is missing {missing}.")
+            text = json.dumps(parsed, ensure_ascii=False)
+
+        return LLMResponse(
+            text=text, parsed=parsed, input_tokens=in_tokens, output_tokens=out_tokens,
+            stop_reason="max_tokens" if out_tokens >= max_tokens else "end_turn",
+            model=model_id, raw_content=[response],
+        )
+
+    def _complete_lmi(self, model_id: str, chat: list[dict], max_tokens: int, json_schema: dict | None) -> LLMResponse:
+        tok = _llama_tokenizer()
+        prompt = tok.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
+        params: dict[str, Any] = {"max_new_tokens": max_tokens, "temperature": 0.0, "details": True}
+        if json_schema is not None:
+            params["guided_json"] = json_schema
+        raw = self._client.invoke_endpoint(
+            EndpointName=model_id,
+            ContentType="application/json",
+            Accept="application/json",
+            Body=json.dumps({"inputs": prompt, "parameters": params}),
+        )
+        response = json.loads(raw["Body"].read())
+        details = response.get("details") or {}
+        # LMI 0.33 + vLLM 0.8 returns byte-level token pieces joined raw
+        # ("ĠParis" for " Paris"). The token list is in details; the
+        # tokenizer's inverse mapping recovers the exact text.
+        pieces = [t.get("text", "") for t in details.get("tokens", [])]
+        if pieces:
+            text = tok.convert_tokens_to_string(pieces)
+        else:
+            text = (response.get("generated_text") or "").replace(chr(0x120), " ").replace(chr(0x10A), chr(10))
+        finish = details.get("finish_reason")
+        in_tokens = int(details.get("prompt_tokens") or len(tok(prompt)["input_ids"]))
+        out_tokens = int(details.get("generated_tokens") or len(tok(text)["input_ids"]))
+
+        parsed = None
+        if json_schema is not None:
+            if finish == "length":
+                raise RuntimeError(f"{model_id} hit max_new_tokens ({max_tokens}) before closing the JSON response.")
+            required = list(json_schema.get("required", []))
+            parsed = _normalise(_extract_json(text, required), required)
+            missing = [k for k in required if k not in parsed]
+            if missing:
+                raise RuntimeError(f"{model_id} JSON response is missing {missing}.")
+            text = json.dumps(parsed, ensure_ascii=False)
+
+        return LLMResponse(
+            text=text, parsed=parsed, input_tokens=in_tokens, output_tokens=out_tokens,
+            stop_reason={"eos_token": "end_turn", "stop": "end_turn", "length": "max_tokens"}.get(finish, finish or "end_turn"),
+            model=model_id, raw_content=[response],
+        )
 
     def complete(
         self,
@@ -431,8 +596,18 @@ class _SageMakerClient:
             "max_tokens": min(max_tokens, self.MAX_OUTPUT),
             "temperature": 0.0,
         }
+        settings = get_settings()
+        if settings.sagemaker_engine == "vllm":
+            return self._complete_lmi(model_id, chat, body["max_tokens"], json_schema)
+        if settings.sagemaker_engine == "triton":
+            return self._complete_triton(model_id, chat, body["max_tokens"], json_schema)
         if json_schema is not None:
             body["response_format"] = {"type": "json", "value": json_schema}
+        adapter = settings.sagemaker_adapter
+        if adapter:
+            # In TGI's chat-completions API the `model` field selects a LoRA
+            # adapter loaded via LORA_ADAPTERS; omitted = base model.
+            body["model"] = adapter
 
         raw = self._client.invoke_endpoint(
             EndpointName=model_id,
